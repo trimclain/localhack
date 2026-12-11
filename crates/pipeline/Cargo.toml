@@ -1,0 +1,11 @@
+[package]
+name = "pipeline"
+description = "Local-only document pipeline: extract, detect, pseudonymise, split, restore. No network."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pdf-extract = "0.12.1"
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }

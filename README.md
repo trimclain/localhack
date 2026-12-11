@@ -10,6 +10,50 @@ Built for **Local Hack for Local AI** (Copernicus Berlin × AMD): a 6-hour build
 
 ---
 
+## Prototype status (what runs today)
+
+A working Rust prototype is in this repo: a Tauri desktop app over a Cargo workspace.
+
+| Step | Status |
+|---|---|
+| Paste text, open `.txt` or text-layer `.pdf` | ✅ (`pdf-extract`, pure Rust) |
+| Detect: regex + checksums (IBAN mod-97, Steuer-ID), names after titles/fields, address blocks, signatures, first names before known surnames | ✅ |
+| Placeholders with coreference (`Anna Schmidt` / `Frau Schmidt` / `Schmidts` → `[PERSON_1]`), key map in memory only | ✅ |
+| Review gate: click highlights to hide/show, hide any selected text, tick/untick lines, exact outgoing text shown | ✅ |
+| **Lemonade picks the lines** the question needs (JSON-schema constrained, falls back to all lines) | ✅ |
+| **Local-only answer via Lemonade** (summary, deadline, amount, next step) | ✅ |
+| Leak check before send; `send()` only accepts a leak-checked brief (enforced by the type system) | ✅ |
+| Bridge to a cloud model (any OpenAI-compatible API, off unless `CLOUD_API_KEY` is set) | ✅ code, not tested against a real provider |
+| Tolerant restore (`[Person_1]`, `PERSON 1`, …) with flags for unknown placeholders | ✅ |
+| Eval CLI on 6 fake labelled letters | ✅ |
+| OCR for photos/scans (Tesseract) | ❌ next |
+| GLiNER model layer (ONNX) | ❌ next: rules only for now |
+
+**First measurements** (Qwen3-1.7B-GGUF on an 8 GB RAM laptop, CPU, `cargo run -p eval -- --select`):
+
+- Labelled items leaked: **0 of 39** on our 6 letters. ⚠️ The rules were tuned on these same letters, so this overstates real recall: write new, unseen letters before quoting a number in the pitch.
+- Outgoing size: full pseudonymised letter 94% of the original; **minimal brief picked by the local model 58%** (40-76% per letter).
+- Local model latency: ~57 s for the first call (model load), then ~15 s per line selection on CPU. JSON was valid on every call.
+
+### Quick start (Windows; macOS/Linux analogous)
+
+```powershell
+# 1. Lemonade running with the model (one-time download, 1.06 GB)
+curl.exe -X POST http://localhost:13305/api/v1/pull -H "Content-Type: application/json" -d '{\"model_name\":\"Qwen3-1.7B-GGUF\"}'
+
+# 2. Optional: copy .env.example to .env and set CLOUD_API_KEY for bridge mode
+copy .env.example .env
+
+# 3. Tests, eval, app
+cargo test --workspace
+cargo run -p eval -- --select
+cargo run -p privacy-avatar
+```
+
+Needs Rust (stable) and, on Windows, the Visual Studio C++ Build Tools; on Linux the Tauri prerequisites (WebKitGTK etc., see section 15).
+
+---
+
 ## Table of contents
 
 1. [The problem](#1-the-problem)
@@ -417,21 +461,13 @@ privacy-avatar/
 ├── crates/
 │   ├── pipeline/               # pure library, no network, no Tauri
 │   │   └── src/
-│   │       ├── extract.rs      # pdfium text, Tesseract OCR with word confidences
-│   │       ├── detect.rs       # regex + checksums, GLiNER (ort); merge + uncertainty
-│   │       ├── pseudonymise.rs # placeholder assignment, coreference by surname, key map
-│   │       ├── sentences.rs    # German-aware sentence splitting + numbering
-│   │       └── restore.rs      # tolerant placeholder restore, unmatched flags
-│   ├── local/                  # Lemonade client (loopback only)
-│   │   └── src/
-│   │       ├── lemonade.rs     # OpenAI-compatible chat calls, timeouts, host check
-│   │       ├── select.rs       # numbered sentences -> Lemonade -> sentence indices
-│   │       └── answer.rs       # local-only answering
-│   ├── bridge/
-│   │   └── src/
-│   │       ├── leak_check.rs   # scan outgoing text for every original value
-│   │       └── send.rs         # the ONLY external network call
-│   └── eval/                   # CLI binary: leaks, recall per type, size, quality sheet
+│   │       ├── extract.rs      # .txt / text-layer PDF (pdf-extract); OCR to come
+│   │       ├── detect.rs       # regex + checksums, name/address heuristics; merge + uncertainty
+│   │       ├── session.rs      # placeholders, coreference, key map, pseudonymise, leak scan, restore
+│   │       └── sentences.rs    # German-aware sentence splitting + numbering
+│   ├── local/src/lib.rs        # Lemonade client (loopback only): select lines, local answer
+│   ├── bridge/src/lib.rs       # leak_check -> CheckedBrief -> send(): the ONLY external call
+│   └── eval/                   # CLI binary: leaks, recall per type, outgoing size
 ├── src-tauri/                  # Tauri app: commands, session state, config
 │   ├── src/main.rs
 │   ├── capabilities/           # minimal permissions for the webview
@@ -480,8 +516,8 @@ cp .env.example .env
 
 # 6. Run and test
 cargo test -p pipeline
-cargo run -p eval -- data/letters
-cargo tauri dev
+cargo run -p eval -- --select
+cargo run -p privacy-avatar   # or: cargo tauri dev
 ```
 
 Release builds per platform: `cargo tauri build` on each target OS (cross-compiling Tauri apps is not practical; use one CI runner per OS after the event).

@@ -1,0 +1,17 @@
+[package]
+name = "privacy-avatar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bridge = { version = "0.1.0", path = "../crates/bridge" }
+local = { version = "0.1.0", path = "../crates/local" }
+pipeline = { version = "0.1.0", path = "../crates/pipeline" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tauri = "2.13.0"
+tokio = "1.54.1"
+
+[build-dependencies]
+tauri-build = "2.8.0"

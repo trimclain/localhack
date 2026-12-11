@@ -7,6 +7,8 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+static DATE_LIKE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,2}\.\s?\d{1,2}\.\s?\d{2,4}$|^\d{1,2}\.\s?[A-Za-zÄäÖöÜü]+\s\d{4}$").unwrap());
+
 /// A sensitive value found in text that is about to leave. Carries the
 /// entity id and label only, never the value.
 #[derive(Clone, Debug, Serialize)]
@@ -69,6 +71,15 @@ impl Session {
             }
         }
         if label == Label::Person {
+            // "Nguyen" alone after "Nguyen Van Minh" (family name first): same person.
+            if !value.trim().contains(' ') && value.chars().count() >= 3 {
+                let v = value.trim().to_lowercase();
+                for e in &self.entities {
+                    if e.label == Label::Person && e.text.split_whitespace().any(|w| w.to_lowercase() == v) {
+                        return e.placeholder.clone();
+                    }
+                }
+            }
             if let Some(surname) = surname(value) {
                 for e in &self.entities {
                     if e.label == Label::Person && surname_of(&e.text) == Some(surname.to_lowercase()) {
@@ -110,6 +121,7 @@ impl Session {
             id,
             text: value,
             label: h.label,
+            label_name: h.label.display(),
             start: h.start,
             end: h.end,
             score: h.score,
@@ -149,6 +161,46 @@ impl Session {
             self.entities[id].end = end;
         }
         Some(id)
+    }
+
+    /// Add an item found by the local LLM pass. Kept only if the exact value
+    /// really occurs in the letter and is not already hidden; amounts,
+    /// dates (other than birth dates), laws and organisations are ignored
+    /// because the answer needs them. Returns true if it was added.
+    pub fn add_found(&mut self, value: &str, label: Label) -> bool {
+        let value = value.trim().trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\'' | '(' | ')'));
+        if value.chars().count() < 3 || value.contains('[') || label == Label::Org {
+            return false;
+        }
+        let lower = value.to_lowercase();
+        if lower.contains("eur") || value.contains('€') || value.contains('§') || lower.contains("bgb") {
+            return false;
+        }
+        let digits = value.chars().filter(|c| c.is_ascii_digit()).count();
+        let looks_like_date = DATE_LIKE.is_match(value);
+        if looks_like_date && label != Label::DateOfBirth {
+            return false;
+        }
+        // Common words the small model sometimes flags.
+        if value.split_whitespace().count() == 1 && digits == 0 && value.chars().count() < 4 {
+            return false;
+        }
+        let text = self.original_text.clone();
+        let spans = if label.is_numeric() && digits > 0 { find_numeric(&text, value) } else { find_ci(&text, value) };
+        let Some(&(start, end)) = spans.first() else { return false };
+        // Already covered by something hidden? Then nothing to add.
+        let pseudo = self.pseudonymise(&text);
+        let still_visible = if label.is_numeric() && digits > 0 {
+            !find_numeric(&pseudo, value).is_empty()
+        } else {
+            !find_ci(&pseudo, value).is_empty()
+        };
+        if !still_visible {
+            return false;
+        }
+        let hit = Hit { start, end, label, score: 0.6, uncertain: true };
+        self.add_hit(&text, &hit, Source::LocalLlm);
+        true
     }
 
     /// Detect sensitive items in the user's own question and add them, so

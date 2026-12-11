@@ -6,12 +6,13 @@ license.workspace = true
 
 [dependencies]
 bridge = { version = "0.1.0", path = "../crates/bridge" }
+flow = { version = "0.1.0", path = "../crates/flow" }
 local = { version = "0.1.0", path = "../crates/local" }
 pipeline = { version = "0.1.0", path = "../crates/pipeline" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tauri = "2.13.0"
-tokio = "1.54.1"
+tokio = { version = "1.54.1", features = ["sync"] }
 
 [build-dependencies]
 tauri-build = "2.8.0"

@@ -2,3 +2,4 @@
 .env
 /models
 /src-tauri/gen
+/vendor

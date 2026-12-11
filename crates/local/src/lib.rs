@@ -186,34 +186,119 @@ pub struct Selection {
     pub fallback: bool,
 }
 
-/// Short, structured local-only answer. A 1-2B model is good at extracting
-/// these fields; long legal writing is left to the optional bridge.
+/// Local-only answer to the user's question. A 1-2B model is good at
+/// short, structured answers; long legal writing is left to the bridge.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LocalAnswer {
-    pub summary: String,
+    pub answer: String,
     pub deadline: String,
     pub amount: String,
     pub next_step: String,
 }
 
-pub async fn answer(client: &LemonadeClient, question: &str, excerpt: &str) -> Result<LocalAnswer, LocalError> {
-    let system = "You help someone understand a German letter. Answer in simple English. \
-        Use only the letter excerpt. Placeholders like [PERSON_1] stand for real names: copy them exactly. \
-        Return JSON with: summary (what the letter wants, max 2 sentences), deadline (date or \"none stated\"), \
-        amount (with currency or \"none stated\"), next_step (one concrete action, max 2 sentences).";
+pub async fn answer(client: &LemonadeClient, question: &str, letter: &str) -> Result<LocalAnswer, LocalError> {
+    let system = "You help someone understand an official or rental letter from Germany. \
+        Answer the user's question directly, in the same language as the question (English if unsure), in simple words. \
+        Use only facts from the letter. Placeholders like [PERSON_1] or [PASSPORT_1] stand for real details: copy them exactly, never invent values. \
+        Return JSON with: answer (2-4 sentences that answer the question), deadline (the relevant date, or \"none stated\"), \
+        amount (money involved with currency, or \"none stated\"), next_step (one concrete action for the user, 1-2 sentences).";
     let schema = json!({
         "type": "object",
-        "required": ["summary", "deadline", "amount", "next_step"],
+        "required": ["answer", "deadline", "amount", "next_step"],
         "properties": {
-            "summary": { "type": "string" },
+            "answer": { "type": "string" },
             "deadline": { "type": "string" },
             "amount": { "type": "string" },
             "next_step": { "type": "string" }
         }
     });
-    let user = format!("Question: {question}\n\nLetter excerpt:\n{excerpt}");
-    let reply = client.chat(system, &user, Some(schema), 300).await?;
+    let letter = cap(letter, 7000);
+    let user = format!("Letter:\n{letter}\n\nQuestion: {question}");
+    let reply = client.chat(system, &user, Some(schema), 350).await?;
     serde_json::from_str(&reply).map_err(|e| LocalError::BadReply(e.to_string()))
+}
+
+/// One personal-data item the local model found that the rules missed.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub text: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+/// Detection layer 2: the rules already replaced what they found with
+/// [PLACEHOLDERS]; the local model lists personal data still visible.
+/// The caller must verify every value against the original letter.
+pub async fn find_missed(client: &LemonadeClient, redacted_letter: &str) -> Result<Vec<Finding>, LocalError> {
+    // Small models copy bracketed placeholders back, so blank them out.
+    static PH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[A-Z_]+_\d+\]").unwrap());
+    let blanked = PH.replace_all(redacted_letter, "___").into_owned();
+    let system = "You find personal data in a German letter. Personal details already removed are shown as ___ ; never return ___.\n\
+        Return only items that are still written out in the text:\n\
+        - PERSON: names of private people (e.g. \"Jan Weber\", \"Mia\").\n\
+        - ID_NUMBER / CASE_NO / PASSPORT / TAX_ID: personal numbers or codes (customer, contract, insurance, ID, passport numbers).\n\
+        - ADDRESS, PHONE, EMAIL, IBAN, DATE_OF_BIRTH, BIRTH_PLACE, NATIONALITY.\n\
+        Never return: amounts, dates of the letter, deadlines, laws, offices, companies, institutions.\n\
+        Example: \"Laut Nachbar Jan Weber ist die Wohnung ab 01.03.2027 frei.\" -> {\"items\":[{\"text\":\"Jan Weber\",\"type\":\"PERSON\"}]}\n\
+        If nothing is left: {\"items\":[]}";
+    let schema = json!({
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "maxItems": 15,
+                "items": {
+                    "type": "object",
+                    "required": ["text", "type"],
+                    "properties": {
+                        "text": { "type": "string" },
+                        "type": { "type": "string", "enum": [
+                            "PERSON", "ADDRESS", "DATE_OF_BIRTH", "BIRTH_PLACE", "NATIONALITY", "PASSPORT",
+                            "ID_NUMBER", "TAX_ID", "CASE_NO", "PHONE", "EMAIL", "IBAN"
+                        ] }
+                    }
+                }
+            }
+        }
+    });
+    #[derive(Deserialize)]
+    struct Raw {
+        items: Vec<Finding>,
+    }
+    let mut all = Vec::new();
+    for chunk in chunks(&blanked, 4000).into_iter().take(3) {
+        let reply = client.chat(system, &format!("Letter:\n{chunk}"), Some(schema.clone()), 300).await?;
+        let raw: Raw = serde_json::from_str(&reply).map_err(|e| LocalError::BadReply(e.to_string()))?;
+        all.extend(raw.items.into_iter().filter(|f| !f.text.contains("___") && !f.text.trim().is_empty()));
+    }
+    Ok(all)
+}
+
+fn cap(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// Split long text at paragraph breaks into pieces of about `size` chars.
+fn chunks(s: &str, size: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for para in s.split("\n\n") {
+        if !cur.is_empty() && cur.chars().count() + para.chars().count() > size {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push_str("\n\n");
+        }
+        cur.push_str(cap(para, size));
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 #[cfg(test)]

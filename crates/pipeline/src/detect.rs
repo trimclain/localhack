@@ -1,9 +1,15 @@
-//! Rule-based detection: regex patterns with checksums and German letter
-//! context words. Deterministic, fast and testable.
+//! Rule-based detection, layer 1 of 2 (layer 2 is the local LLM pass in
+//! the `local` crate). Deterministic, fast, testable, and tolerant of
+//! common OCR slips (missing colons, "a" for "ä", "O" for "0").
 //!
-//! This is the first detection layer from the README. A GLiNER model (via
-//! ONNX) can be added later as a second layer; the user can also hide any
-//! text by hand in the review gate.
+//! Three kinds of rules:
+//! 1. Labelled fields: a context word ("Reisepass-Nr.", "Geburtsort",
+//!    "Steuer-ID", "Name") followed by a value. The value is read token by
+//!    token and stops at the first ordinary word.
+//! 2. Shapes: IBAN (mod-97), Steuer-ID (check digit), social security
+//!    numbers, passport MRZ lines, e-mail, phone, streets, postcodes.
+//! 3. Letter layout: names after "Frau"/"Herrn"/"Mr", address blocks,
+//!    signatures, first names in front of a known surname.
 
 use regex::Regex;
 use serde::Serialize;
@@ -19,12 +25,33 @@ pub enum Label {
     Phone,
     Iban,
     TaxId,
+    Passport,
+    IdNumber,
     CaseNo,
     DateOfBirth,
+    BirthPlace,
+    Nationality,
     Custom,
 }
 
 impl Label {
+    pub const ALL: [Label; 14] = [
+        Label::Person,
+        Label::Org,
+        Label::Address,
+        Label::Email,
+        Label::Phone,
+        Label::Iban,
+        Label::TaxId,
+        Label::Passport,
+        Label::IdNumber,
+        Label::CaseNo,
+        Label::DateOfBirth,
+        Label::BirthPlace,
+        Label::Nationality,
+        Label::Custom,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Label::Person => "PERSON",
@@ -34,36 +61,66 @@ impl Label {
             Label::Phone => "PHONE",
             Label::Iban => "IBAN",
             Label::TaxId => "TAX_ID",
+            Label::Passport => "PASSPORT",
+            Label::IdNumber => "ID_NUMBER",
             Label::CaseNo => "CASE_NO",
             Label::DateOfBirth => "DATE_OF_BIRTH",
+            Label::BirthPlace => "BIRTH_PLACE",
+            Label::Nationality => "NATIONALITY",
             Label::Custom => "CUSTOM",
         }
     }
 
-    pub const ALL: [Label; 10] = [
-        Label::Person,
-        Label::Org,
-        Label::Address,
-        Label::Email,
-        Label::Phone,
-        Label::Iban,
-        Label::TaxId,
-        Label::CaseNo,
-        Label::DateOfBirth,
-        Label::Custom,
-    ];
-
-    pub fn parse(s: &str) -> Option<Label> {
-        let s = s.to_ascii_uppercase().replace(' ', "_");
-        Label::ALL.into_iter().find(|l| l.as_str() == s)
+    /// Human-readable name for the UI.
+    pub fn display(self) -> &'static str {
+        match self {
+            Label::Person => "Name",
+            Label::Org => "Organisation",
+            Label::Address => "Address",
+            Label::Email => "E-mail",
+            Label::Phone => "Phone number",
+            Label::Iban => "Bank account (IBAN)",
+            Label::TaxId => "Tax number",
+            Label::Passport => "Passport number",
+            Label::IdNumber => "ID / insurance number",
+            Label::CaseNo => "Reference number",
+            Label::DateOfBirth => "Date of birth",
+            Label::BirthPlace => "Place of birth",
+            Label::Nationality => "Nationality",
+            Label::Custom => "Hidden by you",
+        }
     }
 
-    /// Values that are mostly digits: compare them with spaces, dashes and
-    /// slashes stripped, because OCR and people format them differently.
+    pub fn parse(s: &str) -> Option<Label> {
+        let s = s.trim().to_ascii_uppercase().replace([' ', '-'], "_");
+        let alias = match s.as_str() {
+            "NAME" => "PERSON",
+            "ORGANISATION" | "ORGANIZATION" | "COMPANY" => "ORG",
+            "ID" | "ID_CARD" | "SOCIAL_SECURITY" | "INSURANCE_NUMBER" | "RESIDENCE_PERMIT" => "ID_NUMBER",
+            "PASSPORT_NUMBER" => "PASSPORT",
+            "ACCOUNT" | "CUSTOMER_NUMBER" | "REFERENCE" | "CASE_NUMBER" | "CONTRACT_NUMBER" => "CASE_NO",
+            "DOB" | "BIRTHDATE" | "BIRTH_DATE" => "DATE_OF_BIRTH",
+            "PLACE_OF_BIRTH" | "BIRTHPLACE" => "BIRTH_PLACE",
+            "TAX" | "TAX_NUMBER" => "TAX_ID",
+            "PHONE_NUMBER" | "TELEPHONE" => "PHONE",
+            other => other,
+        };
+        Label::ALL.into_iter().find(|l| l.as_str() == alias)
+    }
+
+    /// Values that are mostly digits/codes: compare them with spaces,
+    /// dashes and slashes stripped, because OCR and people format them
+    /// differently.
     pub fn is_numeric(self) -> bool {
         matches!(
             self,
-            Label::Iban | Label::Phone | Label::TaxId | Label::CaseNo | Label::DateOfBirth
+            Label::Iban
+                | Label::Phone
+                | Label::TaxId
+                | Label::Passport
+                | Label::IdNumber
+                | Label::CaseNo
+                | Label::DateOfBirth
         )
     }
 }
@@ -72,6 +129,7 @@ impl Label {
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Regex,
+    LocalLlm,
     User,
     Question,
 }
@@ -83,6 +141,7 @@ pub struct Entity {
     pub id: usize,
     pub text: String,
     pub label: Label,
+    pub label_name: &'static str,
     pub start: usize,
     pub end: usize,
     pub score: f32,
@@ -109,45 +168,150 @@ fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("valid regex")
 }
 
+// ------------------------------------------------------- labelled fields --
+
+#[derive(Clone, Copy)]
+enum Kind {
+    /// Number/code: tokens with digits or short capitals ("65 140798 M 012").
+    Code,
+    /// 1-3 capitalised words.
+    Name,
+    /// One word, any case ("indisch").
+    Word,
+    /// A date ("14.07.1998", "14. Juli 1998").
+    Date,
+}
+
+/// (context words, label, value kind). Matched case-insensitively; "ä"
+/// may be "a" (OCR), the colon after the word is optional.
+const FIELDS: &[(&str, Label, Kind)] = &[
+    (r"reisepass(?:[- ]?(?:nr|nummer|no)\.?)?|pass(?:[- ]?nr\.?|nummer)|passport(?:[ -]?(?:no|nr|number|#)\.?)?|dokumentennummer|document (?:no\.?|number)", Label::Passport, Kind::Code),
+    (r"(?:personal)?ausweis(?:[- ]?(?:nr|nummer)\.?)?|personalausweisnummer|id[- ]?(?:card )?(?:no\.?|nr\.?|number|nummer)|identity card(?: no\.?| number)?|aufenthaltstitel[- ]?(?:nr\.?|nummer)|aufenthaltserlaubnis[- ]?(?:nr\.?|nummer)|eat[- ]?(?:nr\.?|nummer)|visum(?:[- ]?(?:nr\.?|nummer))|visa (?:no\.?|number)|sozialversicherungs[- ]?(?:nr\.?|nummer)|rentenversicherungs[- ]?(?:nr\.?|nummer)|sv[- ]?(?:nr\.?|nummer)|kranken(?:versicherten|kassen)?[- ]?(?:nr\.?|nummer)|versicherten[- ]?(?:nr\.?|nummer)|social security (?:no\.?|number)|national insurance (?:no\.?|number)|f[üu]hrerschein[- ]?(?:nr\.?|nummer)|azr[- ]?(?:nr\.?|nummer)|matrikel[- ]?(?:nr\.?|nummer)|student id|personal[- ]?(?:nr\.?|nummer)|mitarbeiter[- ]?(?:nr\.?|nummer)", Label::IdNumber, Kind::Code),
+    (r"steuer[- ]?id|steuer[- ]?identifikationsnummer|steuerliche identifikationsnummer|identifikationsnummer|idnr\.?|tax id|steuer[- ]?(?:nr\.?|nummer)", Label::TaxId, Kind::Code),
+    (r"aktenzeichen|az\.|gesch[äa]fts[- ]?zeichen|unser zeichen|ihr zeichen|kassenzeichen|buchungszeichen|kunden[- ]?(?:nr\.?|nummer)|beitrags[- ]?(?:nr\.?|nummer)|vertrags[- ]?(?:nr\.?|nummer)|mietvertrags[- ]?(?:nr\.?|nummer)|mitglieds[- ]?(?:nr\.?|nummer)|versicherungs[- ]?(?:nr\.?|nummer)|referenz(?:[- ]?(?:nr\.?|nummer))?|vorgangs[- ]?(?:nr\.?|nummer)|antrags[- ]?(?:nr\.?|nummer)|rechnungs[- ]?(?:nr\.?|nummer)|bestell[- ]?(?:nr\.?|nummer)|z[äa]hler[- ]?(?:nr\.?|nummer)|vertragskonto|objekt[- ]?(?:nr\.?|nummer)|wohnungs[- ]?(?:nr\.?|nummer)|bg[- ]?(?:nr\.?|nummer)|nummer der bedarfsgemeinschaft|kfz[- ]?kennzeichen|kennzeichen|reference(?: no\.?| number)?|case (?:no\.?|number)|file (?:no\.?|number)|customer (?:no\.?|number)|account (?:no\.?|number)|employee (?:id|no\.?|number)|staff (?:id|no\.?|number)|personal[- ]?(?:nr\.?|nummer)|mitarbeiter[- ]?(?:nr\.?|nummer)|personalnummer", Label::CaseNo, Kind::Code),
+    (r"geburtsdatum|geb\.|geboren am|date of birth|birth date|dob", Label::DateOfBirth, Kind::Date),
+    (r"geburtsort|geboren in|place of birth|birthplace", Label::BirthPlace, Kind::Name),
+    (r"staatsangeh[öo]rigkeit|nationalit[äa]t|nationality|citizenship", Label::Nationality, Kind::Word),
+    (r"vor- und nachname|vor- und zuname|familienname|nachname|vorname|vornamen|geburtsname|name|surname|given names?|first name|last name|full name|mieter(?:in)?|vermieter(?:in)?|antragsteller(?:in)?|absender(?:in)?|empf[äa]nger(?:in)?|kontoinhaber(?:in)?|ansprechpartner(?:in)?|sachbearbeiter(?:in)?|unterzeichner(?:in)?|patient(?:in)?|versicherte[r]?|account holder|applicant|tenant|landlord", Label::Person, Kind::Name),
+];
+
+static FIELD_RES: LazyLock<Vec<(Regex, Label, Kind)>> = LazyLock::new(|| {
+    FIELDS
+        .iter()
+        .map(|(words, label, kind)| {
+            // Word boundary before; separator after (colon optional, OCR).
+            (re(&format!(r"(?i)(?:^|[^\p{{L}}])(?:{words})[ \t]*[:.(]?[ \t]*")), *label, *kind)
+        })
+        .collect()
+});
+
+static CODE_TOKEN: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z0-9][A-Za-z0-9/.\-<]*$"));
+static NAME_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| re(&format!(r"^[{UP}][\p{{L}}'’]*(?:-[{UP}][\p{{L}}'’]*)?$")));
+static WORD_TOKEN: LazyLock<Regex> = LazyLock::new(|| re(r"^[\p{L}][\p{L}\-]+$"));
+static DATE_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^\d{1,2}\.?[ \t]?(?:\d{1,2}\.?|[A-Za-zÄäÖöÜü]{3,9}\.?)[ \t]?\d{2,4}")
+});
+
+/// Read a value of `kind` starting at `pos`, on the same line.
+fn read_value(text: &str, pos: usize, kind: Kind) -> Option<(usize, usize)> {
+    let line_end = text[pos..].find('\n').map(|i| pos + i).unwrap_or(text.len());
+    let line = &text[pos..line_end];
+    match kind {
+        Kind::Date => DATE_VALUE.find(line).map(|m| (pos + m.start(), pos + m.end())),
+        Kind::Code | Kind::Name | Kind::Word => {
+            let mut end = pos;
+            let mut count = 0;
+            let mut has_digit = false;
+            let max = match kind {
+                Kind::Code => 6,
+                Kind::Name => 3,
+                _ => 1,
+            };
+            let mut offset = 0;
+            for raw in line.split(' ') {
+                let tok_start = pos + offset;
+                offset += raw.len() + 1;
+                if raw.is_empty() {
+                    break; // double space ends the value
+                }
+                let tok = raw.trim_end_matches([',', ';', ')', '.']);
+                let stop_after = tok.len() != raw.len(); // punctuation ends the value
+                let ok = match kind {
+                    Kind::Code => {
+                        CODE_TOKEN.is_match(tok)
+                            && (tok.chars().any(|c| c.is_ascii_digit())
+                                || (tok.chars().count() <= 4 && tok.chars().all(|c| c.is_ascii_uppercase())))
+                    }
+                    Kind::Name => NAME_TOKEN.is_match(tok) && !NOT_NAMES.contains(&tok) && !NOT_NAME_SECOND.contains(&tok),
+                    _ => WORD_TOKEN.is_match(tok),
+                };
+                if !ok || tok.is_empty() {
+                    break;
+                }
+                has_digit |= tok.chars().any(|c| c.is_ascii_digit());
+                end = tok_start + tok.len();
+                count += 1;
+                if count >= max || stop_after {
+                    break;
+                }
+            }
+            if count == 0 || (matches!(kind, Kind::Code) && !has_digit) {
+                return None;
+            }
+            // A trailing capital-only token ("M") belongs only if a digit
+            // group follows it; trim a dangling one.
+            let v = &text[pos..end];
+            let v = v.trim_end();
+            Some((pos, pos + v.len()))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- shapes --
+
 static IBAN: LazyLock<Regex> =
     LazyLock::new(|| re(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b"));
 static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| re(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"));
-static PHONE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?:\+49|0049|\b0)[1-9][\d \t/()-]{5,18}\d"));
-static PHONE_CTX: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)(?:tel\.?|telefon|mobil|handy|fax)\s*:?\s*(\+?[\d][\d \t/()-]{5,18}\d)"));
+static PHONE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:\+\d{2}|00\d{2}|\b0)[1-9][\d \t/()-]{5,18}\d"));
+static PHONE_CTX: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:tel\.?|telefon|mobil|handy|fax|phone|mobile)[ \t]*:?[ \t]*(\+?[\d][\d \t/()-]{5,18}\d)")
+});
 static TAX_ID_11: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{2} ?\d{3} ?\d{3} ?\d{3}\b"));
-static TAX_ID_CTX: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:steuer-?id|steuerliche identifikationsnummer|identifikationsnummer|idnr\.?)\s*:?\s*$")
-});
 static STEUERNUMMER: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{2,3}/\d{3,4}/\d{4,5}\b"));
-static CASE_NO: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:aktenzeichen|az\.|gesch[äa]ftszeichen|kassenzeichen|kundennummer|beitragsnummer|kunden-nr\.?|vertragsnummer|vertrags-nr\.?|mietvertragsnummer|mitgliedsnummer|versicherungsnummer|rentenversicherungsnummer|steuernummer|referenz(?:nummer)?|objekt-?nr\.?|wohnungs-?nr\.?|bg-nummer|nummer der bedarfsgemeinschaft)\s*:?\s*([A-Z0-9][A-Z0-9/.\- ]{2,28}[A-Z0-9])")
-});
-static DOB: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)(?:geb\.|geboren am|geburtsdatum:?)\s*(\d{1,2}\.\s?\d{1,2}\.\s?\d{4})")
-});
+/// German social security number: 12 characters, letter in position 9.
+static SOZIALVERS: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{2}[ ]?\d{6}[ ]?[A-Z][ ]?\d{3}\b"));
+/// Passport/ID machine-readable zone lines.
+static MRZ: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^[A-Z0-9<]{25,44}$"));
+/// Mixed letter/digit codes like "Z4819275" or "Y3KLOP7R4": typical for
+/// document numbers. Flagged "check me".
+static ALNUM_CODE: LazyLock<Regex> = LazyLock::new(|| re(r"\b[A-Z0-9]{7,12}\b"));
 static STREET: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"\b(?:[{UP}][{LO}]+[- ])?[{UP}][{LO}]*(?:straße|strasse|str\.|weg|allee|platz|gasse|ring|damm|ufer|chaussee|steig|pfad)[ \t]+\d+[ \t]?[a-zA-Z]?\b|\b[{UP}][{LO}]+er[ \t]+(?:Straße|Strasse|Str\.|Weg|Allee|Platz|Ring|Damm)[ \t]+\d+[ \t]?[a-zA-Z]?\b|\b(?:[{UP}][{LO}]+-){{1,3}}(?:Straße|Strasse|Str\.|Weg|Allee|Platz|Ring|Damm|Ufer)[ \t]+\d+[ \t]?[a-zA-Z]?\b"
+        r"\b(?:[{UP}][{LO}]+[- ])?[{UP}][{LO}]*(?:straße|strasse|str\.|weg|allee|platz|gasse|ring|damm|ufer|chaussee|steig|pfad|markt)[ \t]+\d+[ \t]?[a-zA-Z]?\b|\b[{UP}][{LO}]+er[ \t]+(?:Straße|Strasse|Str\.|Weg|Allee|Platz|Ring|Damm|Markt)[ \t]+\d+[ \t]?[a-zA-Z]?\b|\b(?:[{UP}][{LO}]+-){{1,3}}(?:Straße|Strasse|Str\.|Weg|Allee|Platz|Ring|Damm|Ufer)[ \t]+\d+[ \t]?[a-zA-Z]?(?:[ \t]?-[ \t]?\d+)?\b"
     ))
 });
-static POSTCODE_CITY: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(r"\b\d{{5}}[ \t]+[{UP}][{LO}]+(?:[- ][{UP}][{LO}]+)?"))
-});
+static POSTCODE_CITY: LazyLock<Regex> =
+    LazyLock::new(|| re(&format!(r"\b\d{{5}}[ \t]+[{UP}][{LO}]+(?:[- ][{UP}][{LO}]+)?")));
 static FLOOR: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\b(?:\d\.\s?(?:OG|Obergeschoss|Etage)|(?:Vorderhaus|Hinterhaus|Seitenflügel)(?:,?\s*\d\.\s?OG)?|(?:WE|Wohnung)\s+(?:Nr\.\s*)?\d+[a-z]?)\b")
+    re(r"(?i)\b(?:\d\.\s?(?:OG|Obergeschoss|Etage)(?:\s+(?:links|rechts|mitte))?|(?:Vorderhaus|Hinterhaus|Seitenflügel)(?:,?\s*\d\.\s?OG)?|(?:WE|Wohnung)\s+(?:Nr\.\s*)?\d+[a-z]?)\b")
 });
 static PERSON_TITLE: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"\b(?:Herrn?|Frau|Hr\.|Fr\.)[ \t]+(?:(?:Dr\.|Prof\.)[ \t]+)*((?:[{UP}]\.[ \t]?|[{UP}][{LO}]+(?:-[{UP}][{LO}]+)?[ \t]+)?[{UP}][{LO}]+(?:-[{UP}][{LO}]+)?)"
+        r"\b(?:Herrn?|Frau|Hr\.|Fr\.|Mr\.?|Mrs\.?|Ms\.?|Miss|Mx\.?)[ \t]+(?:(?:Dr\.|Prof\.)[ \t]+)*((?:[{UP}]\.[ \t]?|[{UP}][{LO}]+(?:-[{UP}][{LO}]+)?[ \t]+){{0,2}}[{UP}][{LO}]+(?:-[{UP}][{LO}]+)?)"
     ))
 });
-static PERSON_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+/// A name right after a role word: "Hausmeister Dariusz Nowak",
+/// "Ihr Mitbewohner Kofi Mensah", "Tochter Mia", "Rechtsanwältin Dr. Klein".
+static PERSON_ROLE: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?:Mieter(?:in)?|Vermieter(?:in)?|Name|Vor- und Nachname|Absender(?:in)?|Empfänger(?:in)?|Antragsteller(?:in)?|Ansprechpartner(?:in)?|Sachbearbeiter(?:in)?|Kontoinhaber(?:in)?|Unterzeichner(?:in)?)\s*:[ \t]*([{UP}][{LO}]+(?:-[{UP}][{LO}]+)?(?:[ \t]+[{UP}][{LO}]+(?:-[{UP}][{LO}]+)?){{1,2}})"
+        r"\b(?:Hausmeister(?:in)?|Mitbewohner(?:in)?|Nachbar(?:in)?|Untermieter(?:in)?|Hauptmieter(?:in)?|Mitmieter(?:in)?|Ehemann|Ehefrau|Ehegatte|Ehegattin|Lebenspartner(?:in)?|Partner(?:in)?|Freund(?:in)?|Tochter|Sohn|Kind|Bruder|Schwester|Mutter|Vater|Onkel|Tante|Kolleg(?:e|in)|Leiter(?:in)?|Zeug(?:e|in)|Arzt|Ärztin|Betreuer(?:in)?|Vormund|Vertreter(?:in)?|Bevollmächtigte[rn]?|Rechtsanwalt|Rechtsanwältin|Anwalt|Anwältin|Steuerberater(?:in)?|Mitarbeiter(?:in)?|Sachbearbeiter(?:in)?|Ansprechpartner(?:in)?|Eigentümer(?:in)?|Vermieter(?:in)?|Mieter(?:in)?|Bürge|Bürgin|flatmate|roommate|neighbou?r|landlord|tenant|caretaker|daughter|son|husband|wife|partner)s?[ \t]+(?:(?:Dr\.|Prof\.)[ \t]+)?((?:[{UP}][{LO}]+(?:-[{UP}][{LO}]+)?)(?:[ \t]+[{UP}][{LO}]+(?:-[{UP}][{LO}]+)?)?)"
     ))
+});
+/// A signature on one line: "i. A. Weiß", "i.A. Petra Lehmann".
+static PERSON_IA: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(r"(?m)\bi\.[ \t]?A\.[ \t]+((?:[{UP}][{LO}]+[ \t]+)?[{UP}][{LO}]+(?:-[{UP}][{LO}]+)?)[ \t]*$"))
 });
 static NAME_LINE: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
@@ -170,7 +334,10 @@ const NOT_NAMES: &[&str] = &[
     "München", "Köln", "Frankfurt", "Leipzig", "Dresden", "Bankverbindung", "Telefon", "Zahlung",
     "Begründung", "Nachzahlung", "Mahnung", "Widerspruch", "Frist", "Kaution", "Absender",
     "Empfänger", "Steuerbescheid", "Einkommensteuerbescheid", "Nebenkostenabrechnung", "Ort",
-    "Postanschrift", "Öffnungszeiten", "Im", "Auftrag", "Ihr", "Team", "Kundenservice", "Sprechzeiten", "Gläubiger", "Vermieter", "Mieter",
+    "Postanschrift", "Öffnungszeiten", "Im", "Auftrag", "Team", "Kundenservice", "Sprechzeiten",
+    "Gläubiger", "Vermieter", "Mieter", "Herrn", "Herr", "Herm", "Frau", "Verlängerung",
+    "Anforderung", "Einladung", "Zahlungserinnerung", "Betriebskostenabrechnung", "Rückzahlung",
+    "Mieterhöhungsverlangen", "Dear", "Sincerely", "Regards", "Kind", "Best", "Yours",
 ];
 
 /// Capitalised words that follow a name in German sentences but are not names.
@@ -182,6 +349,7 @@ const NOT_NAME_SECOND: &[&str] = &[
     "Unterschrift", "Zustimmung", "Forderung", "Nachzahlung", "Rückzahlung", "Abrechnung",
     "Einspruch", "Widerspruch", "Termin", "Akte", "Familie", "Sohn", "Tochter", "Ehemann",
     "Ehefrau", "Mutter", "Vater", "Kinder", "Arbeitgeber", "Bank", "Zimmer", "Haus", "Anfrage",
+    "Geburtsdatum", "Geburtsort", "Staatsangehörigkeit", "Datum", "Tel", "Telefon", "E-Mail",
 ];
 
 fn push(hits: &mut Vec<Hit>, start: usize, end: usize, label: Label, score: f32, uncertain: bool) {
@@ -241,6 +409,16 @@ fn trim_span(text: &str, start: usize, end: usize) -> (usize, usize) {
 pub fn detect(text: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
 
+    // 1. Labelled fields.
+    for (r, label, kind) in FIELD_RES.iter() {
+        for m in r.find_iter(text) {
+            if let Some((s, e)) = read_value(text, m.end(), *kind) {
+                push(&mut hits, s, e, *label, 0.92, false);
+            }
+        }
+    }
+
+    // 2. Shapes.
     for m in IBAN.find_iter(text) {
         let valid = iban_valid(m.as_str());
         // A failed checksum is often an OCR slip (O/0, l/1): keep it, flag it.
@@ -264,32 +442,28 @@ pub fn detect(text: &str) -> Vec<Hit> {
         }
     }
     for m in TAX_ID_11.find_iter(text) {
-        let before = &text[..m.start()];
-        let ctx_start = before.char_indices().rev().nth(40).map(|(i, _)| i).unwrap_or(0);
-        let has_ctx = TAX_ID_CTX.is_match(&before[ctx_start..]);
         if steuer_id_valid(m.as_str()) {
             push(&mut hits, m.start(), m.end(), Label::TaxId, 0.97, false);
-        } else if has_ctx {
-            push(&mut hits, m.start(), m.end(), Label::TaxId, 0.6, true);
         }
     }
     for m in STEUERNUMMER.find_iter(text) {
         push(&mut hits, m.start(), m.end(), Label::TaxId, 0.85, false);
     }
-    for c in CASE_NO.captures_iter(text) {
-        let g = c.get(1).unwrap();
-        // Stop at the end of the line and at trailing punctuation.
-        let raw = &text[g.start()..g.end()];
-        let cut = raw.find(['\n', '\r']).unwrap_or(raw.len());
-        let (s, e) = trim_span(text, g.start(), g.start() + cut);
-        let e = s + text[s..e].trim_end_matches(['.', '-', '/']).len();
-        if text[s..e].chars().any(|c| c.is_ascii_digit()) {
-            push(&mut hits, s, e, Label::CaseNo, 0.9, false);
+    for m in SOZIALVERS.find_iter(text) {
+        push(&mut hits, m.start(), m.end(), Label::IdNumber, 0.9, false);
+    }
+    for m in MRZ.find_iter(text) {
+        if m.as_str().contains('<') {
+            push(&mut hits, m.start(), m.end(), Label::Passport, 0.95, false);
         }
     }
-    for c in DOB.captures_iter(text) {
-        let g = c.get(1).unwrap();
-        push(&mut hits, g.start(), g.end(), Label::DateOfBirth, 0.95, false);
+    for m in ALNUM_CODE.find_iter(text) {
+        let s = m.as_str();
+        let digits = s.chars().filter(|c| c.is_ascii_digit()).count();
+        let letters = s.chars().filter(|c| c.is_ascii_uppercase()).count();
+        if digits >= 3 && letters >= 1 {
+            push(&mut hits, m.start(), m.end(), Label::IdNumber, 0.6, true);
+        }
     }
     for m in STREET.find_iter(text) {
         push(&mut hits, m.start(), m.end(), Label::Address, 0.9, false);
@@ -304,6 +478,8 @@ pub fn detect(text: &str) -> Vec<Hit> {
         let (s, e) = trim_span(text, m.start(), m.end());
         push(&mut hits, s, e, Label::Org, 0.8, false);
     }
+
+    // 3. Letter layout.
     for c in PERSON_TITLE.captures_iter(text) {
         let g = c.get(1).unwrap();
         // "Frau Schmidts Wohnung": German nouns are capitalised, so a second
@@ -313,19 +489,76 @@ pub fn detect(text: &str) -> Vec<Hit> {
         if words.len() == 2 && NOT_NAME_SECOND.contains(&words[1]) {
             end = g.start() + words[0].len();
         }
-        push(&mut hits, g.start(), end, Label::Person, 0.9, false);
+        if !NOT_NAMES.contains(&words[0]) {
+            push(&mut hits, g.start(), end, Label::Person, 0.9, false);
+        }
     }
-    for c in PERSON_FIELD.captures_iter(text) {
+    for c in PERSON_IA.captures_iter(text) {
         let g = c.get(1).unwrap();
-        push(&mut hits, g.start(), g.end(), Label::Person, 0.9, false);
+        push(&mut hits, g.start(), g.end(), Label::Person, 0.8, false);
+    }
+    for c in PERSON_ROLE.captures_iter(text) {
+        let g = c.get(1).unwrap();
+        let words: Vec<&str> = g.as_str().split([' ', '\t']).filter(|w| !w.is_empty()).collect();
+        if NOT_NAMES.contains(&words[0]) || NOT_NAME_SECOND.contains(&words[0]) || matches!(words[0], "Herr" | "Herrn" | "Frau") {
+            continue;
+        }
+        let end = if words.len() == 2 && (NOT_NAME_SECOND.contains(&words[1]) || NOT_NAMES.contains(&words[1])) {
+            g.start() + words[0].len()
+        } else {
+            g.end()
+        };
+        push(&mut hits, g.start(), end, Label::Person, 0.85, false);
     }
     for h in &mut hits {
         (h.start, h.end) = trim_span(text, h.start, h.end);
     }
+    // "Vermieter: Wohnbau Spree GmbH" is a company, not a person.
+    let orgs: Vec<(usize, usize)> = hits.iter().filter(|h| h.label == Label::Org).map(|h| (h.start, h.end)).collect();
+    hits.retain(|h| h.label != Label::Person || orgs.iter().all(|&(s, e)| h.end <= s || h.start >= e));
     detect_name_lines(text, &hits.clone(), &mut hits);
 
     let merged = merge(hits);
     extend_first_names(text, merged)
+}
+
+/// Names on their own line: directly above a street address (address block)
+/// or right after the closing formula (signature). Marked uncertain.
+fn detect_name_lines(text: &str, found: &[Hit], hits: &mut Vec<Hit>) {
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        lines.push((offset, line.trim_end_matches(['\n', '\r'])));
+        offset += line.len();
+    }
+    let is_address_line = |start: usize, len: usize| {
+        found.iter().any(|h| h.label == Label::Address && h.start >= start && h.start < start + len.max(1))
+    };
+    for (i, &(start, line)) in lines.iter().enumerate() {
+        let Some(c) = NAME_LINE.captures(line) else { continue };
+        let g = c.get(1).unwrap();
+        if g.as_str().split_whitespace().any(|w| NOT_NAMES.contains(&w) || NOT_NAME_SECOND.contains(&w)) {
+            continue;
+        }
+        let next_is_address = lines
+            .iter()
+            .skip(i + 1)
+            .find(|(_, l)| !l.trim().is_empty())
+            .is_some_and(|&(s, l)| is_address_line(s, l.len()));
+        let after_closing = lines[..i]
+            .iter()
+            .rev()
+            .filter(|(_, l)| !l.trim().is_empty())
+            .take(2) // "Mit freundlichen Grüßen" / "Im Auftrag" / name
+            .any(|(_, l)| {
+                let l = l.to_lowercase();
+                l.contains("grüße") || l.contains("grüßen") || l.contains("gruß") || l.contains("regards")
+                    || l.contains("sincerely") || l.contains("auftrag") || l.contains("i. a.") || l.contains("i.a.")
+            });
+        if next_is_address || after_closing {
+            push(hits, start + g.start(), start + g.end(), Label::Person, 0.7, true);
+        }
+    }
 }
 
 /// "Olena Kovalenko" where only "Kovalenko" was found (after "Frau"):
@@ -344,72 +577,43 @@ fn extend_first_names(text: &str, mut hits: Vec<Hit>) -> Vec<Hit> {
         for c in r.captures_iter(text) {
             let first = c.get(1).unwrap();
             let word = first.as_str();
-            if NOT_NAMES.contains(&word) || NOT_NAME_SECOND.contains(&word)
-                || matches!(word, "Herr" | "Herrn" | "Frau" | "Sehr" | "Liebe" | "Lieber" | "Geehrte" | "Geehrter")
+            if NOT_NAMES.contains(&word)
+                || NOT_NAME_SECOND.contains(&word)
+                || matches!(word, "Sehr" | "Liebe" | "Lieber" | "Geehrte" | "Geehrter" | "Hallo")
             {
                 continue;
             }
-            extra.push(Hit { start: first.start(), end: c.get(0).unwrap().end(), label: Label::Person, score: 0.75, uncertain: true });
+            extra.push(Hit {
+                start: first.start(),
+                end: c.get(0).unwrap().end(),
+                label: Label::Person,
+                score: 0.75,
+                uncertain: true,
+            });
         }
     }
     hits.extend(extra);
     merge(hits)
 }
 
-/// Names on their own line: directly above a street address (address block)
-/// or right after the closing formula (signature). Marked uncertain.
-fn detect_name_lines(text: &str, found: &[Hit], hits: &mut Vec<Hit>) {
-    let mut lines = Vec::new();
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        lines.push((offset, line.trim_end_matches(['\n', '\r'])));
-        offset += line.len();
-    }
-    let is_address_line = |start: usize, len: usize| {
-        found.iter().any(|h| h.label == Label::Address && h.start >= start && h.start < start + len.max(1))
-    };
-    for (i, &(start, line)) in lines.iter().enumerate() {
-        let Some(c) = NAME_LINE.captures(line) else { continue };
-        let g = c.get(1).unwrap();
-        let first = g.as_str().split_whitespace().next().unwrap_or("");
-        if NOT_NAMES.contains(&first)
-            || g.as_str().split_whitespace().any(|w| NOT_NAMES.contains(&w))
-        {
-            continue;
-        }
-        let next_is_address = lines
-            .get(i + 1)
-            .is_some_and(|&(s, l)| is_address_line(s, l.len()));
-        let after_closing = lines[..i]
-            .iter()
-            .rev()
-            .find(|(_, l)| !l.trim().is_empty())
-            .is_some_and(|(_, l)| {
-                let l = l.to_lowercase();
-                l.contains("grüße") || l.contains("grüßen") || l.contains("gruß") || l.contains("i. a.") || l.contains("i.a.")
-            });
-        if next_is_address || after_closing {
-            push(hits, start + g.start(), start + g.end(), Label::Person, 0.7, true);
-        }
-    }
-}
-
 fn priority(label: Label) -> u8 {
     match label {
-        Label::Iban | Label::Email | Label::TaxId => 5,
-        Label::DateOfBirth | Label::CaseNo => 4,
-        Label::Person => 3,
+        Label::Custom => 7,
+        Label::Iban | Label::Email | Label::Passport => 6,
+        Label::TaxId | Label::IdNumber | Label::DateOfBirth => 5,
+        Label::CaseNo => 4,
+        Label::Person | Label::BirthPlace | Label::Nationality => 3,
         Label::Address | Label::Org => 2,
         Label::Phone => 1,
-        Label::Custom => 6,
     }
 }
 
-/// Resolve overlaps: keep the higher-priority, then longer, hit.
-fn merge(mut hits: Vec<Hit>) -> Vec<Hit> {
+/// Resolve overlaps: confident beats uncertain, then priority, then length.
+pub fn merge(mut hits: Vec<Hit>) -> Vec<Hit> {
     hits.sort_by(|a, b| {
-        priority(b.label)
-            .cmp(&priority(a.label))
+        a.uncertain
+            .cmp(&b.uncertain)
+            .then(priority(b.label).cmp(&priority(a.label)))
             .then((b.end - b.start).cmp(&(a.end - a.start)))
             .then(b.score.total_cmp(&a.score))
     });
@@ -418,7 +622,6 @@ fn merge(mut hits: Vec<Hit>) -> Vec<Hit> {
         if kept.iter().all(|k| h.end <= k.start || h.start >= k.end) {
             kept.push(h);
         } else if let Some(k) = kept.iter_mut().find(|k| k.start == h.start && k.end == h.end) {
-            // Same span from two detectors: confident if either is.
             k.uncertain &= h.uncertain;
         }
     }
@@ -432,6 +635,10 @@ mod tests {
 
     fn labels(text: &str) -> Vec<(String, Label)> {
         detect(text).into_iter().map(|h| (text[h.start..h.end].to_string(), h.label)).collect()
+    }
+
+    fn has(found: &[(String, Label)], s: &str, l: Label) -> bool {
+        found.iter().any(|(t, x)| t == s && *x == l)
     }
 
     #[test]
@@ -450,29 +657,79 @@ mod tests {
     fn finds_core_items() {
         let t = "Sehr geehrte Frau Anna Schmidt,\nIhre IBAN DE89 3704 0044 0532 0130 00 und Steuer-ID 86 095 742 719.\nAktenzeichen: 12 K 345/26\nE-Mail: anna.schmidt@example.de, Tel. 030 1234567\nMusterstraße 12, 10115 Berlin, geb. 03.04.1999";
         let found = labels(t);
-        let has = |s: &str, l: Label| found.iter().any(|(t, x)| t == s && *x == l);
-        assert!(has("Anna Schmidt", Label::Person), "{:?}", found.iter().map(|f| &f.0).collect::<Vec<_>>());
-        assert!(has("DE89 3704 0044 0532 0130 00", Label::Iban));
-        assert!(has("86 095 742 719", Label::TaxId));
-        assert!(has("12 K 345/26", Label::CaseNo));
-        assert!(has("anna.schmidt@example.de", Label::Email));
-        assert!(has("030 1234567", Label::Phone));
-        assert!(has("Musterstraße 12", Label::Address));
-        assert!(has("10115 Berlin", Label::Address));
-        assert!(has("03.04.1999", Label::DateOfBirth));
+        assert!(has(&found, "Anna Schmidt", Label::Person), "{:?}", found.iter().map(|f| &f.0).collect::<Vec<_>>());
+        assert!(has(&found, "DE89 3704 0044 0532 0130 00", Label::Iban));
+        assert!(has(&found, "86 095 742 719", Label::TaxId));
+        assert!(has(&found, "12 K 345/26", Label::CaseNo));
+        assert!(has(&found, "anna.schmidt@example.de", Label::Email));
+        assert!(has(&found, "030 1234567", Label::Phone));
+        assert!(has(&found, "Musterstraße 12", Label::Address));
+        assert!(has(&found, "10115 Berlin", Label::Address));
+        assert!(has(&found, "03.04.1999", Label::DateOfBirth));
+    }
+
+    #[test]
+    fn identity_documents_with_ocr_slips() {
+        // As read by OCR from a phone photo: missing colons, "a" for "ä", O for 0.
+        let t = "Geschaftszeichen: LEA-IV-2231/26\nReisepass-Nr.: Z4819275\nAufenthaltstitel-Nr Y3KLOP7R4\nGeburtsdatum: 14.07.1998, Geburtsort Pune\nStaatsangehörigkeit indisch\nIhre Sozialversicherungsnummer 65 140798 M 012 ist uns bekannt\nPassport No. C01X00T47\nP<DEUMUSTERMANN<<ERIKA<<<<<<<<<<<<<<<<<<<<<<";
+        let found = labels(t);
+        let dbg = found.iter().map(|f| format!("{:?}={}", f.1, f.0)).collect::<Vec<_>>();
+        assert!(has(&found, "LEA-IV-2231/26", Label::CaseNo), "{dbg:?}");
+        assert!(has(&found, "Z4819275", Label::Passport), "{dbg:?}");
+        assert!(has(&found, "Y3KLOP7R4", Label::IdNumber), "{dbg:?}");
+        assert!(has(&found, "14.07.1998", Label::DateOfBirth), "{dbg:?}");
+        assert!(has(&found, "Pune", Label::BirthPlace), "{dbg:?}");
+        assert!(has(&found, "indisch", Label::Nationality), "{dbg:?}");
+        assert!(has(&found, "65 140798 M 012", Label::IdNumber), "{dbg:?}");
+        assert!(has(&found, "C01X00T47", Label::Passport), "{dbg:?}");
+        assert!(found.iter().any(|(t, l)| t.starts_with("P<DEU") && *l == Label::Passport), "{dbg:?}");
+    }
+
+    #[test]
+    fn form_fields_and_english() {
+        let t = "Vorname: Arjun\nNachname: Mehta\nDate of birth: 14 July 1998\nNationality: Indian\nDear Mr Smith,\nPhone: +44 20 7946 0958";
+        let found = labels(t);
+        let dbg = found.iter().map(|f| format!("{:?}={}", f.1, f.0)).collect::<Vec<_>>();
+        assert!(has(&found, "Arjun", Label::Person), "{dbg:?}");
+        assert!(has(&found, "Mehta", Label::Person), "{dbg:?}");
+        assert!(has(&found, "14 July 1998", Label::DateOfBirth), "{dbg:?}");
+        assert!(has(&found, "Indian", Label::Nationality), "{dbg:?}");
+        assert!(has(&found, "Smith", Label::Person), "{dbg:?}");
+        assert!(found.iter().any(|(t, l)| t.contains("7946") && *l == Label::Phone), "{dbg:?}");
+    }
+
+    #[test]
+    fn unseen_letter_gaps() {
+        let t = "Herrn Nguyen Van Minh\nIhres Vermieters Jürgen Albrecht fehlt. Ihr Geburtsdatum (02.02.2001) ist erfasst.\nEmployee ID: BL-00417\nMit freundlichen Grüßen\ni. A. Weiß\n";
+        let found: Vec<(String, Label)> = detect(t).into_iter().map(|h| (t[h.start..h.end].to_string(), h.label)).collect();
+        for (want, label) in [("Nguyen Van Minh", Label::Person), ("Jürgen Albrecht", Label::Person), ("02.02.2001", Label::DateOfBirth), ("BL-00417", Label::CaseNo), ("Weiß", Label::Person)] {
+            assert!(found.iter().any(|(t, l)| t == want && *l == label), "missed {want}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn names_after_role_words() {
+        let t = "Laut Hausmeister Dariusz Nowak wohnt bei Ihnen Ihr Mitbewohner Kofi Mensah, der nicht im Mietvertrag steht. Ihre Tochter Mia besucht die Kita. Ihr Vermieter Wohnbau Spree GmbH.";
+        let found = labels(t);
+        let dbg = found.iter().map(|f| format!("{:?}={}", f.1, f.0)).collect::<Vec<_>>();
+        assert!(has(&found, "Dariusz Nowak", Label::Person), "{dbg:?}");
+        assert!(has(&found, "Kofi Mensah", Label::Person), "{dbg:?}");
+        assert!(has(&found, "Mia", Label::Person), "{dbg:?}");
+        assert!(!found.iter().any(|(t, l)| t.contains("Wohnbau") && *l == Label::Person), "{dbg:?}");
     }
 
     #[test]
     fn address_block_and_signature() {
-        let t = "Anna Schmidt\nMusterstraße 12\n10115 Berlin\n\nMit freundlichen Grüßen\n\nKlaus Becker\n";
+        let t = "Anna Schmidt\nMusterstraße 12\n10115 Berlin\n\nMit freundlichen Grüßen\nIm Auftrag\n\nKlaus Becker\n";
         let found = labels(t);
-        assert!(found.iter().any(|(s, l)| s == "Anna Schmidt" && *l == Label::Person));
-        assert!(found.iter().any(|(s, l)| s == "Klaus Becker" && *l == Label::Person));
+        assert!(has(&found, "Anna Schmidt", Label::Person));
+        assert!(has(&found, "Klaus Becker", Label::Person));
+        assert!(!found.iter().any(|(t, _)| t == "Im Auftrag"));
     }
 
     #[test]
-    fn keeps_amounts_and_deadlines() {
-        let t = "Bitte zahlen Sie 450,00 EUR bis zum 15.01.2027 gemäß § 558 BGB.";
-        assert!(detect(t).is_empty());
+    fn keeps_amounts_deadlines_and_laws() {
+        let t = "Bitte zahlen Sie 450,00 EUR bis zum 15.01.2027 gemäß § 558 BGB. Der Bescheid vom 03.12.2026 gilt.";
+        assert!(detect(t).is_empty(), "{:?}", labels(t).iter().map(|f| &f.0).collect::<Vec<_>>());
     }
 }

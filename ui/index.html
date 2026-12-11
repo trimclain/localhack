@@ -10,130 +10,41 @@
   <header class="top">
     <div class="brand">
       <img src="icon.png" alt="" class="logo">
-      <div>
-        <h1>Privacy Avatar</h1>
-        <p class="tagline">The AI meets your stand-in, not you.</p>
-      </div>
+      <span class="name">Privacy Avatar</span>
     </div>
-    <div class="chips">
-      <span id="chip-local" class="chip">Local model: checking…</span>
-      <span id="chip-cloud" class="chip">Bridge: checking…</span>
-    </div>
+    <span id="status" class="status">Checking local AI…</span>
   </header>
 
-  <main>
-    <!-- Step 1 -->
-    <section class="card" id="step-input">
-      <div class="step-head">
-        <span class="step-no">1</span>
-        <h2>Your letter and your question</h2>
-        <span class="hint">Read on this device only.</span>
-      </div>
-      <div class="input-grid">
-        <div class="field">
-          <div class="label-row">
-            <label for="letter">Letter text</label>
-            <div class="actions-inline">
-              <button type="button" class="btn ghost small" id="btn-example">Load example letter</button>
-              <label class="btn ghost small file-btn">Open .txt or .pdf<input type="file" id="file" accept=".txt,.pdf,text/plain,application/pdf"></label>
-            </div>
-          </div>
-          <textarea id="letter" spellcheck="false" placeholder="Paste a German letter here, or open a .txt / .pdf file."></textarea>
-        </div>
-        <div class="field question-col">
-          <label for="question">Your question</label>
-          <textarea id="question" class="short" placeholder="e.g. Do I have to agree to the rent increase, and by when?"></textarea>
-          <button type="button" class="btn primary" id="btn-analyze">Find personal details</button>
-          <p class="note">Detection runs on this device with fixed rules and checksums. Nothing is sent anywhere in this step.</p>
-          <p class="error" id="err-input" hidden></p>
-        </div>
-      </div>
-    </section>
-
-    <!-- Step 2 -->
-    <section class="card" id="step-review" hidden>
-      <div class="step-head">
-        <span class="step-no">2</span>
-        <h2>Review what would leave</h2>
-        <span class="hint" id="found-summary"></span>
-      </div>
-      <div class="review-grid">
-        <div class="pane">
-          <div class="pane-head">
-            <h3>Your letter <span class="tag stay">stays here</span></h3>
-            <div class="legend">
-              <span class="mark hidden-mark">hidden</span>
-              <span class="mark uncertain-mark">check me</span>
-              <span class="mark shown-mark">shown</span>
-            </div>
-          </div>
-          <p class="note">Click a highlight to hide or show it. Select any other text and press “Hide selection”.</p>
-          <div id="original" class="doc"></div>
-          <div class="hide-more">
-            <button type="button" class="btn ghost small" id="btn-hide-selection">Hide selection</button>
-            <input type="text" id="custom-text" placeholder="…or type text to hide everywhere">
-            <button type="button" class="btn ghost small" id="btn-hide-custom">Hide</button>
-          </div>
-          <div id="entity-list" class="entity-list"></div>
-        </div>
-
-        <div class="pane">
-          <div class="pane-head">
-            <h3>Lines of the letter <span class="tag">pseudonymised</span></h3>
-            <button type="button" class="btn accent small" id="btn-select">Let local AI pick lines</button>
-          </div>
-          <p class="note" id="selection-note"></p>
-          <ol id="sentences" class="sentences"></ol>
-        </div>
-      </div>
-
-      <div class="outgoing">
-        <div class="pane-head">
-          <h3>Outgoing text: exactly this, nothing else</h3>
-          <span class="size" id="outgoing-size"></span>
-        </div>
-        <pre id="outgoing"></pre>
-      </div>
-    </section>
-
-    <!-- Step 3 -->
-    <section class="card" id="step-answer" hidden>
-      <div class="step-head">
-        <span class="step-no">3</span>
-        <h2>Get an answer</h2>
-      </div>
-      <div class="answer-actions">
-        <div class="choice">
-          <button type="button" class="btn primary" id="btn-local">Answer locally</button>
-          <p class="note"><strong>Nothing leaves this device.</strong> Lemonade runs a small model here: a short summary, deadline, amount and next step.</p>
-        </div>
-        <div class="choice">
-          <button type="button" class="btn secondary" id="btn-cloud">Send outgoing text to cloud AI</button>
-          <p class="note" id="cloud-note">Sends only the outgoing text above, after a final leak check. Gives a fuller explanation and a German reply draft.</p>
-        </div>
-      </div>
-      <p class="error" id="err-answer" hidden></p>
-      <div id="answer-local" class="answer" hidden>
-        <h3>Local answer <span class="tag stay">nothing left this device</span></h3>
-        <dl>
-          <dt>What the letter wants</dt><dd id="a-summary"></dd>
-          <dt>Deadline</dt><dd id="a-deadline"></dd>
-          <dt>Amount</dt><dd id="a-amount"></dd>
-          <dt>Next step</dt><dd id="a-next"></dd>
-        </dl>
-        <p class="note" id="a-meta"></p>
-      </div>
-      <div id="answer-cloud" class="answer" hidden>
-        <h3>Cloud answer <span class="tag">names restored on this device</span></h3>
-        <pre id="c-text"></pre>
-        <p class="note" id="c-meta"></p>
+  <main id="chat" class="chat" aria-live="polite">
+    <section id="welcome" class="welcome">
+      <img src="icon.png" alt="" class="welcome-logo">
+      <h1>Ask about any German letter</h1>
+      <p>Attach a PDF, a phone photo or a scan and ask your question. It is read on this laptop, and your personal details are hidden before any AI sees it.</p>
+      <div class="suggestions">
+        <button type="button" class="suggestion" data-q="Do I have to agree to the rent increase, and by when?">Try the example letter: “Do I have to agree to the rent increase?”</button>
       </div>
     </section>
   </main>
 
-  <footer>
-    Pseudonymisation, not anonymisation: detection can miss things, so you check every word before anything leaves.
+  <footer class="composer-wrap">
+    <div id="drop-hint" class="drop-hint" hidden>Drop your letter here</div>
+    <div class="composer">
+      <div id="attachments" class="attachments" hidden></div>
+      <div class="composer-row">
+        <label class="icon-btn" title="Attach a letter (PDF, photo, scan or text)">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 6.5v10a4.5 4.5 0 0 1-9 0V5a3 3 0 0 1 6 0v10.5a1.5 1.5 0 0 1-3 0V6.5" /></svg>
+          <input type="file" id="file" accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.webp,.bmp,.txt,application/pdf,image/*,text/plain">
+          <span class="sr-only">Attach a letter</span>
+        </label>
+        <textarea id="question" rows="1" placeholder="Ask about your letter…" aria-label="Your question"></textarea>
+        <button type="button" id="send" class="send" title="Send" aria-label="Send" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6" /></svg>
+        </button>
+      </div>
+    </div>
+    <p class="fineprint">Everything runs on this laptop. Detection can miss things: open “Behind the scenes” to check what was hidden.</p>
   </footer>
+
   <script src="example.js"></script>
   <script src="app.js"></script>
 </body>

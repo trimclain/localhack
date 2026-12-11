@@ -12,42 +12,43 @@ Built for **Local Hack for Local AI** (Copernicus Berlin × AMD): a 6-hour build
 
 ## Prototype status (what runs today)
 
-A working Rust prototype is in this repo: a Tauri desktop app over a Cargo workspace.
+A working Rust prototype is in this repo: a Tauri desktop app over a Cargo workspace. It is a **chat**: attach a letter (PDF, phone photo, scan or text) and ask a question in the same box. Reading, detection, pseudonymising and answering all happen behind the scenes; you see your question and the answer. A **"Behind the scenes"** panel under each answer shows what was read, what was hidden (with toggles), what the model saw, and an optional minimal cloud brief.
 
 | Step | Status |
 |---|---|
-| Paste text, open `.txt` or text-layer `.pdf` | ✅ (`pdf-extract`, pure Rust) |
-| Detect: regex + checksums (IBAN mod-97, Steuer-ID), names after titles/fields, address blocks, signatures, first names before known surnames | ✅ |
+| Chat UI: one composer for file + question, drag and drop, follow-up questions reuse the letter | ✅ |
+| Read `.txt`, text-layer `.pdf` | ✅ (PDFium, falls back to `pdf-extract`) |
+| **OCR for phone-scanned PDFs and photos** (JPG/PNG/TIFF/WebP, EXIF rotation, German + English) | ✅ Tesseract 5 + PDFium page rendering, ~2.5 s/page |
+| Detection layer 1, rules: 40+ labelled form fields (Reisepass-Nr., Aufenthaltstitel, Geburtsort, Staatsangehörigkeit, SV-Nr., Kunden-Nr., Employee ID, …), checksums (IBAN mod-97, Steuer-ID), MRZ lines, names after titles/roles ("Hausmeister Dariusz Nowak", "Vermieters Jürgen Albrecht"), address blocks, signatures | ✅ |
+| Detection layer 2, **local AI double-check**: Lemonade reads the already-pseudonymised letter and lists anything personal left; every finding is verified against the original text before it is hidden | ✅ (finds little: see below) |
 | Placeholders with coreference (`Anna Schmidt` / `Frau Schmidt` / `Schmidts` → `[PERSON_1]`), key map in memory only | ✅ |
-| Review gate: click highlights to hide/show, hide any selected text, tick/untick lines, exact outgoing text shown | ✅ |
-| **Lemonade picks the lines** the question needs (JSON-schema constrained, falls back to all lines) | ✅ |
-| **Local-only answer via Lemonade** (summary, deadline, amount, next step) | ✅ |
-| Leak check before send; `send()` only accepts a leak-checked brief (enforced by the type system) | ✅ |
-| Bridge to a cloud model (any OpenAI-compatible API, off unless `CLOUD_API_KEY` is set) | ✅ code, not tested against a real provider |
-| Tolerant restore (`[Person_1]`, `PERSON 1`, …) with flags for unknown placeholders | ✅ |
-| Eval CLI on 6 fake labelled letters | ✅ |
-| OCR for photos/scans (Tesseract) | ❌ next |
-| GLiNER model layer (ONNX) | ❌ next: rules only for now |
+| **Local answer via Lemonade** in the question's language (answer, deadline, amount, next step), real names restored on device | ✅ |
+| Optional cloud brief: local model picks the lines the question needs, exact outgoing text shown, leak check, type-safe `send()` | ✅ code, not tested against a real provider |
+| Eval CLI: tuned letters + unseen letters, optional local-AI pass | ✅ |
+| GLiNER model layer (ONNX) | ❌ not built: rules + local LLM instead |
 
-**First measurements** (Qwen3-1.7B-GGUF on an 8 GB RAM laptop, CPU, `cargo run -p eval -- --select`):
+**Measurements** (Qwen3-1.7B-GGUF via Lemonade on an 8 GB RAM laptop):
 
-- Labelled items leaked: **0 of 39** on our 6 letters. ⚠️ The rules were tuned on these same letters, so this overstates real recall: write new, unseen letters before quoting a number in the pitch.
-- Outgoing size: full pseudonymised letter 94% of the original; **minimal brief picked by the local model 58%** (40-76% per letter).
-- Local model latency: ~57 s for the first call (model load), then ~15 s per line selection on CPU. JSON was valid on every call.
+- Tuned set (`cargo run -p eval`, 9 letters incl. a phone-scanned PDF and a rotated photo): **0 of 66** labelled items leaked.
+- **Unseen set** (`cargo run -p eval -- --dir data/unseen`, 3 letters written after the rules): rules alone leaked **4 of 23** (83% recall); with the local-AI pass **2 of 23** (91%). The 4 gaps (three-word name, genitive role word, date of birth in brackets, "i. A." signature) were then fixed as general rules: 0 of 23. ⚠️ So the unseen set is now tuned too; write new letters before quoting a number.
+- Latency: OCR ~2.5 s/page; rules < 0.1 s; local-AI check ~10-30 s; answer ~20-40 s (generation ~6.5 tok/s). First request after start also loads the model (~60 s; the app preloads it at launch).
 
-### Quick start (Windows; macOS/Linux analogous)
+### Quick start (Windows; macOS/Linux: `scripts/setup.sh`)
 
 ```powershell
-# 1. Lemonade running with the model (one-time download, 1.06 GB)
-curl.exe -X POST http://localhost:13305/api/v1/pull -H "Content-Type: application/json" -d '{\"model_name\":\"Qwen3-1.7B-GGUF\"}'
+# 1. One-time: Tesseract, PDFium, German OCR data, the local model (Lemonade must be running)
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 
-# 2. Optional: copy .env.example to .env and set CLOUD_API_KEY for bridge mode
+# 2. Optional: copy .env.example to .env and set CLOUD_API_KEY for the cloud brief
 copy .env.example .env
 
 # 3. Tests, eval, app
 cargo test --workspace
-cargo run -p eval -- --select
+cargo run -p eval -- --dir data/unseen --llm
 cargo run -p privacy-avatar
+
+# Same flow without the UI:
+cargo run -p flow --bin ask -- data/letters/07_aufenthalt_scan.pdf "What do I need to send and by when?"
 ```
 
 Needs Rust (stable) and, on Windows, the Visual Studio C++ Build Tools; on Linux the Tauri prerequisites (WebKitGTK etc., see section 15).
@@ -461,22 +462,26 @@ privacy-avatar/
 ├── crates/
 │   ├── pipeline/               # pure library, no network, no Tauri
 │   │   └── src/
-│   │       ├── extract.rs      # .txt / text-layer PDF (pdf-extract); OCR to come
-│   │       ├── detect.rs       # regex + checksums, name/address heuristics; merge + uncertainty
+│   │       ├── extract.rs      # .txt, PDF text (PDFium), OCR for scans/photos (Tesseract)
+│   │       ├── detect.rs       # field table, checksums, MRZ, name/role/address heuristics; merge
 │   │       ├── session.rs      # placeholders, coreference, key map, pseudonymise, leak scan, restore
 │   │       └── sentences.rs    # German-aware sentence splitting + numbering
-│   ├── local/src/lib.rs        # Lemonade client (loopback only): select lines, local answer
+│   ├── local/src/lib.rs        # Lemonade client (loopback only): answer, find_missed, select lines
+│   ├── flow/                   # one-call ask(file, question): read → detect → check → answer → restore
+│   │                           #   + `ask` CLI binary (same flow, no UI)
 │   ├── bridge/src/lib.rs       # leak_check -> CheckedBrief -> send(): the ONLY external call
 │   └── eval/                   # CLI binary: leaks, recall per type, outgoing size
 ├── src-tauri/                  # Tauri app: commands, session state, config
 │   ├── src/main.rs
 │   ├── capabilities/           # minimal permissions for the webview
 │   └── tauri.conf.json         # CSP, window, bundle settings
-├── ui/                         # webview frontend: input, review gate, mode toggle, reply view
+├── ui/                         # chat UI + "Behind the scenes" panel (plain HTML/CSS/JS, no CDN)
 ├── data/
 │   ├── letters/                # fake German letters (.txt / .pdf / .jpg)
-│   └── labels/                 # ground-truth PII spans per letter (.json)
-├── models/                     # GLiNER ONNX model (git-ignored, fetched by script)
+│   ├── labels/                 # ground-truth PII spans per letter (.json)
+│   └── unseen/                 # letters + labels written after the rules (honest recall check)
+├── scripts/setup.ps1|.sh       # one-time: Tesseract, PDFium, OCR data, local model
+├── vendor/                     # PDFium + tessdata (git-ignored, fetched by setup script)
 ├── .env.example                # LEMONADE_BASE_URL, LOCAL_MODEL, CLOUD_* keys
 └── README.md
 ```
@@ -500,13 +505,11 @@ cargo install tauri-cli --version "^2"
 #    Linux:   libwebkit2gtk-4.1-dev, build-essential, libssl-dev, librsvg2-dev
 #    (see https://tauri.app/start/prerequisites/)
 
-# 4. Native libraries
-#    Tesseract + German data ('deu'):
-#      Linux:   sudo apt install tesseract-ocr tesseract-ocr-deu libtesseract-dev libleptonica-dev
-#      macOS:   brew install tesseract tesseract-lang
-#      Windows: vcpkg install tesseract:x64-windows (or the UB Mannheim build), include 'deu'
-#    PDFium: download the prebuilt library for your OS and place it next to the binary
-#    ONNX Runtime: fetched by the `ort` crate at build time (default)
+# 4. Native libraries (OCR): run the setup script, which installs Tesseract (CLI, called as a
+#    subprocess) and downloads PDFium + deu/eng tessdata into vendor/ (git-ignored)
+#      Windows:      powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+#      macOS/Linux:  scripts/setup.sh
+#    Overrides: TESSERACT_PATH, PDFIUM_DIR. Without them, .txt and text-layer PDFs still work.
 
 # 5. Configure
 cp .env.example .env
@@ -515,8 +518,8 @@ cp .env.example .env
 #   CLOUD_API_KEY=...        # only needed for bridge mode
 
 # 6. Run and test
-cargo test -p pipeline
-cargo run -p eval -- --select
+cargo test --workspace
+cargo run -p eval -- --dir data/unseen --llm
 cargo run -p privacy-avatar   # or: cargo tauri dev
 ```
 

@@ -3,6 +3,8 @@
 //! Usage:
 //!   cargo run -p eval                 # detection only (deterministic, fast)
 //!   cargo run -p eval -- --select     # also run Lemonade sentence selection
+//!   cargo run -p eval -- --llm        # also run the local-AI detection pass
+//!   cargo run -p eval -- --dir data/unseen   # letters not used while writing rules
 //!
 //! For every letter it counts labelled sensitive values that still appear in
 //! the outgoing text. Misses are printed by label only, never by value.
@@ -40,16 +42,19 @@ fn root() -> PathBuf {
 
 #[tokio::main]
 async fn main() {
-    let select = std::env::args().any(|a| a == "--select");
+    let args: Vec<String> = std::env::args().collect();
+    let select = args.iter().any(|a| a == "--select");
+    let llm = args.iter().any(|a| a == "--llm");
+    let dir = args.iter().position(|a| a == "--dir").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| root().join("data"));
     let base = std::env::var("LEMONADE_BASE_URL").unwrap_or_else(|_| "http://localhost:13305/api/v1".into());
     let model = std::env::var("LOCAL_MODEL").unwrap_or_else(|_| "Qwen3-1.7B-GGUF".into());
     let client = local::LemonadeClient::new(&base, &model).expect("loopback Lemonade URL");
 
-    let letters_dir = root().join("data/letters");
+    let letters_dir = dir.join("letters");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&letters_dir)
         .expect("data/letters exists")
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+        .filter(|p| p.extension().is_some_and(|x| matches!(x.to_str(), Some("txt" | "pdf" | "jpg" | "png"))))
         .collect();
     files.sort();
 
@@ -60,13 +65,26 @@ async fn main() {
     println!("{:<22} {:>6} {:>7} {:>9} {:>9}", "letter", "items", "leaked", "redacted", "minimal");
     for path in &files {
         let stem = path.file_stem().unwrap().to_string_lossy().to_string();
-        let text = std::fs::read_to_string(path).expect("read letter");
+        // Same extraction as the app: text, PDF text layer, or OCR for scans/photos.
+        let bytes = std::fs::read(path).expect("read letter");
+        let text = pipeline::extract::extract(&path.to_string_lossy(), &bytes).expect("extract").text;
         let labels: Labels = serde_json::from_str(
-            &std::fs::read_to_string(root().join("data/labels").join(format!("{stem}.json"))).expect("labels file"),
+            &std::fs::read_to_string(dir.join("labels").join(format!("{stem}.json"))).expect("labels file"),
         )
         .expect("valid labels json");
 
         let mut session = Session::new(&text);
+        if llm {
+            // Detection layer 2, as in the app.
+            let redacted = session.pseudonymise(&text);
+            match local::find_missed(&client, &redacted).await {
+                Ok(found) => {
+                    let n = found.iter().filter(|f| Label::parse(&f.kind).is_some_and(|l| session.add_found(&f.text, l))).count();
+                    eprintln!("  {stem}: local AI added {n} item(s)");
+                }
+                Err(e) => eprintln!("  {stem}: local AI check failed: {e}"),
+            }
+        }
         session.absorb_question(&labels.question);
         let sentences = session.sentences();
         let redacted = sentences.join("\n");

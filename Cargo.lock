@@ -2780,7 +2780,6 @@ dependencies = [
  "pdfium-render",
  "regex",
  "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2878,7 +2877,6 @@ dependencies = [
  "local",
  "pipeline",
  "serde",
- "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
